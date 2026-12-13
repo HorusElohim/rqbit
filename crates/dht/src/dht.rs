@@ -1317,19 +1317,44 @@ impl DhtState {
     }
 
     #[inline(never)]
-    pub fn with_config<'a>(mut config: DhtConfig<'a>) -> BoxFuture<'a, crate::Result<Arc<Self>>> {
+    pub fn with_config(config: DhtConfig<'_>) -> BoxFuture<'_, crate::Result<Arc<Self>>> {
+        Self::with_preferred_port(config, false)
+    }
+
+    pub(crate) fn with_preferred_port(
+        mut config: DhtConfig<'_>,
+        preferred_port: bool,
+    ) -> BoxFuture<'_, crate::Result<Arc<Self>>> {
         async move {
             let addr = config
                 .listen_addr
                 .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into());
-            let socket = UdpSocket::bind_udp(
-                addr,
-                librqbit_dualstack_sockets::BindOpts {
-                    request_dualstack: true,
-                    reuseport: false,
-                    device: config.bind_device,
-                },
-            )
+            let bind = |addr| {
+                UdpSocket::bind_udp(
+                    addr,
+                    librqbit_dualstack_sockets::BindOpts {
+                        request_dualstack: true,
+                        reuseport: false,
+                        device: config.bind_device,
+                    },
+                )
+            };
+            let socket = match bind(addr) {
+                Err(librqbit_dualstack_sockets::Error::Bind(io))
+                    if preferred_port
+                        && addr.port() != 0
+                        && (io.kind() == std::io::ErrorKind::AddrInUse
+                            // Winsock can also report WSAEACCES for a reserved port.
+                            || (cfg!(windows) && io.raw_os_error() == Some(10013))) =>
+                {
+                    warn!(
+                        port = addr.port(),
+                        "DHT: saved port unavailable; choosing a new one"
+                    );
+                    bind(SocketAddr::new(addr.ip(), 0))
+                }
+                result => result,
+            }
             .map_err(|e| Error::Bind(Box::new(e)))?;
 
             let listen_addr = socket.bind_addr();
