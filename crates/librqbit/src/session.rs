@@ -293,6 +293,10 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub required_client_name_marker: Option<String>,
 
+    /// Told each step of a magnet's metadata lookup. Not persisted.
+    #[serde(skip)]
+    pub metadata_observer: Option<crate::metadata_progress::MetadataObserver>,
+
     /// Max concurrent connected peers.
     pub peer_limit: Option<usize>,
 
@@ -1280,7 +1284,14 @@ impl Session {
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(
+                            info_hash,
+                            peer_rx,
+                            &trackers,
+                            opts.peer_opts,
+                            opts.initial_peers.clone().unwrap_or_default(),
+                            opts.metadata_observer.clone(),
+                        )
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
@@ -1664,15 +1675,18 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        direct_peers: Vec<SocketAddr>,
+        observer: Option<crate::metadata_progress::MetadataObserver>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
             self.peer_id,
             info_hash,
-            Default::default(),
+            direct_peers,
             peer_rx,
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            observer,
         )
         .await
         {
