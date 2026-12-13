@@ -34,5 +34,6 @@ librqbit-dualstack-sockets.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 # The examples call `tracing_subscriber::fmt::init()`.
 tracing-subscriber = { workspace = true, features = ["fmt"] }
