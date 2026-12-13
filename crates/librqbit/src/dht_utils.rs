@@ -1,4 +1,4 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use buffers::ByteBufOwned;
@@ -7,7 +7,10 @@ use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
-    peer_connection::PeerConnectionOptions, peer_info_reader, spawn_utils::BlockingSpawner,
+    metadata_progress::{MetadataObserver, MetadataProgress, classify_failure, redial_delay},
+    peer_connection::PeerConnectionOptions,
+    peer_info_reader,
+    spawn_utils::BlockingSpawner,
     stream_connect::StreamConnector,
 };
 use librqbit_core::hash_id::Id20;
@@ -27,26 +30,43 @@ pub enum ReadMetainfoResult<Rx> {
     },
 }
 
+/// Reads a torrent's metadata from the first peer that serves it.
+///
+/// Peers from `addrs_stream` are each dialled once. `direct_addrs` are peers
+/// the caller was told about directly (for example in an invitation): they are
+/// dialled first and, after a failure, dialled again with a short backoff, so
+/// a sender that starts listening late is still reached within this lookup.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
     peer_id: Id20,
     info_hash: Id20,
-    initial_addrs: Vec<SocketAddr>,
+    direct_addrs: Vec<SocketAddr>,
     addrs_stream: A,
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    observer: Option<MetadataObserver>,
 ) -> ReadMetainfoResult<A> {
     let mut seen = HashSet::<SocketAddr>::new();
+    let direct: HashSet<SocketAddr> = direct_addrs.iter().copied().collect();
     let mut addrs = addrs_stream;
 
     let semaphore = tokio::sync::Semaphore::new(128);
+    let report = |progress: MetadataProgress| {
+        if let Some(observer) = &observer {
+            observer(progress);
+        }
+    };
 
-    let read_info_guarded = |addr| {
+    let read_info_guarded = |addr: SocketAddr, attempt: u32, delay: Duration| {
         let semaphore = &semaphore;
         let connector = connector.clone();
         let client_name_and_version = client_name_and_version.clone();
+        let observer = observer.clone();
         async move {
-            let token = semaphore.acquire().await?;
+            tokio::time::sleep(delay).await;
+            let token = semaphore.acquire().await;
+            report(MetadataProgress::Dialing { addr, attempt });
             let ret = peer_info_reader::read_metainfo_from_peer(
                 addr,
                 peer_id,
@@ -57,20 +77,22 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 BlockingSpawner::new(1),
                 connector,
                 client_name_and_version,
+                observer,
             )
             .instrument(debug_span!("read_metainfo_from_peer", ?addr))
             .await
             .with_context(|| format!("error reading metainfo from {addr}"));
             drop(token);
-            ret
+            (addr, attempt, ret)
         }
     };
 
     let mut unordered = FuturesUnordered::new();
 
-    for a in initial_addrs {
-        seen.insert(a);
-        unordered.push(read_info_guarded(a));
+    for a in direct_addrs {
+        if seen.insert(a) {
+            unordered.push(read_info_guarded(a, 1, Duration::ZERO));
+        }
     }
 
     let mut addrs_completed = false;
@@ -83,9 +105,18 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
         tokio::select! {
             done = unordered.next(), if !unordered.is_empty() => {
                 match done {
-                    Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
-                    Some(Err(e)) => {
+                    Some((_, _, Ok((info, info_bytes)))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
+                    Some((addr, attempt, Err(e))) => {
                         debug!("{:#}", e);
+                        let retry_in = direct.contains(&addr).then(|| redial_delay(attempt));
+                        report(MetadataProgress::Failed {
+                            addr,
+                            failure: classify_failure(&e),
+                            retry_in,
+                        });
+                        if let Some(delay) = retry_in {
+                            unordered.push(read_info_guarded(addr, attempt + 1, delay));
+                        }
                     },
                     None => unreachable!()
                 }
@@ -95,7 +126,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 match next_addr {
                     Some(addr) => {
                         if seen.insert(addr) {
-                            unordered.push(read_info_guarded(addr));
+                            unordered.push(read_info_guarded(addr, 1, Duration::ZERO));
                         }
                         continue;
                     },
@@ -146,6 +177,7 @@ mod tests {
             None,
             Arc::new(StreamConnector::new(Default::default()).await.unwrap()),
             crate::client_name_and_version().to_owned(),
+            None,
         )
         .await
         {

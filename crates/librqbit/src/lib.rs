@@ -61,6 +61,7 @@ mod ip_ranges;
 pub mod limits;
 mod listen;
 mod merge_streams;
+pub mod metadata_progress;
 mod peer_connection;
 mod peer_info_reader;
 mod piece_tracker;
@@ -96,6 +97,7 @@ pub use librqbit_core::torrent_metainfo::{
     TorrentMetaV1File, TorrentMetaV1Info, TorrentMetaV1Owned,
 };
 pub use listen::{ListenerMode, ListenerOptions};
+pub use metadata_progress::{MetadataFailure, MetadataObserver, MetadataProgress};
 pub use peer_connection::PeerConnectionOptions;
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,

@@ -1,0 +1,144 @@
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use librqbit_core::magnet::Magnet;
+use parking_lot::Mutex;
+use tokio::time::timeout;
+
+use crate::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, ListenerMode,
+    MetadataFailure, MetadataProgress, Session, SessionOptions, create_torrent,
+    listen::ListenerOptions,
+    spawn_utils::BlockingSpawner,
+    tests::test_util::{create_default_random_dir_with_torrents, setup_test_logging},
+};
+
+/// A port nothing listens on yet: bound once by the OS, then released.
+fn free_local_port() -> SocketAddr {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn quiet_session_options(listen: Option<ListenerOptions>) -> SessionOptions {
+    SessionOptions {
+        dht: None,
+        listen,
+        disable_local_service_discovery: true,
+        disable_trackers: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_peer_that_starts_listening_late_is_redialled_and_reported() {
+    setup_test_logging();
+    let content = create_default_random_dir_with_torrents(2, 300_000, Some("rqbit_progress"));
+    let torrent = create_torrent(
+        content.path(),
+        CreateTorrentOptions {
+            piece_length: Some(16384),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let info_hash = torrent.info_hash();
+    let torrent_bytes = torrent.as_bytes().unwrap();
+    let sender_addr = free_local_port();
+
+    let events = Arc::new(Mutex::new(Vec::<MetadataProgress>::new()));
+    let receiver_root = tempfile::TempDir::with_prefix("rqbit_progress_receiver").unwrap();
+    let receiver =
+        Session::new_with_opts(receiver_root.path().to_owned(), quiet_session_options(None))
+            .await
+            .unwrap();
+    let lookup = {
+        let events = events.clone();
+        let magnet = Magnet::from_id20(info_hash, Vec::new(), None).to_string();
+        tokio::spawn(async move {
+            receiver
+                .add_torrent(
+                    AddTorrent::Url(magnet.into()),
+                    Some(AddTorrentOptions {
+                        list_only: true,
+                        initial_peers: Some(vec![sender_addr]),
+                        metadata_observer: Some(Arc::new(move |progress| {
+                            events.lock().push(progress)
+                        })),
+                        ..Default::default()
+                    }),
+                )
+                .await
+        })
+    };
+
+    // The receiver's first dial is refused; the sender only starts listening now.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let sender = Session::new_with_opts(
+        content.path().to_owned(),
+        quiet_session_options(Some(ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            listen_addr: sender_addr,
+            ..Default::default()
+        })),
+    )
+    .await
+    .unwrap();
+    sender
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent_bytes),
+            Some(AddTorrentOptions {
+                output_folder: Some(content.path().to_str().unwrap().to_owned()),
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let listed = match timeout(Duration::from_secs(20), lookup)
+        .await
+        .expect("the lookup should finish once the sender listens")
+        .unwrap()
+        .unwrap()
+    {
+        AddTorrentResponse::ListOnly(listed) => listed,
+        _ => panic!("expected a list-only response"),
+    };
+    assert_eq!(listed.info_hash, info_hash);
+
+    let events = events.lock().clone();
+    assert_eq!(
+        events.first(),
+        Some(&MetadataProgress::Dialing {
+            addr: sender_addr,
+            attempt: 1
+        })
+    );
+    assert!(events.contains(&MetadataProgress::Failed {
+        addr: sender_addr,
+        failure: MetadataFailure::Refused,
+        retry_in: Some(Duration::from_secs(1)),
+    }));
+    assert!(events.contains(&MetadataProgress::Connected { addr: sender_addr }));
+    let offered = events.iter().find_map(|event| match event {
+        MetadataProgress::Offered { metadata_bytes, .. } => Some(*metadata_bytes),
+        _ => None,
+    });
+    let offered = offered.expect("the sender should announce the metadata size");
+    assert!(offered > 0 && offered as usize <= listed.torrent_bytes.len());
+    assert_eq!(
+        events.last(),
+        Some(&MetadataProgress::Received {
+            addr: sender_addr,
+            received_bytes: offered,
+            metadata_bytes: offered,
+        })
+    );
+}
