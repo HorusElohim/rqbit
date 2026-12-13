@@ -142,3 +142,80 @@ async fn a_direct_peer_that_starts_listening_late_is_redialled_and_reported() {
         })
     );
 }
+
+/// The sender a download names directly (an invitation's peer) can be away
+/// for a while, like an iPhone app in the background. Once it listens again
+/// the download must reach it within seconds, not after an hour-long backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_redials_its_direct_peer_within_seconds_once_it_listens() {
+    setup_test_logging();
+    let content = create_default_random_dir_with_torrents(2, 300_000, Some("rqbit_redial"));
+    let torrent = create_torrent(
+        content.path(),
+        CreateTorrentOptions {
+            piece_length: Some(16384),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let torrent_bytes = torrent.as_bytes().unwrap();
+    let sender_addr = free_local_port();
+
+    let receiver_root = tempfile::TempDir::with_prefix("rqbit_redial_receiver").unwrap();
+    let receiver =
+        Session::new_with_opts(receiver_root.path().to_owned(), quiet_session_options(None))
+            .await
+            .unwrap();
+    let download = receiver
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent_bytes.clone()),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![sender_addr]),
+                output_folder: Some(
+                    receiver_root
+                        .path()
+                        .join("out")
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                ),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+
+    // The first dial is refused: nothing listens yet. Ordinary peers would
+    // now wait at least ten seconds before the next dial.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let sender = Session::new_with_opts(
+        content.path().to_owned(),
+        quiet_session_options(Some(ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            listen_addr: sender_addr,
+            ..Default::default()
+        })),
+    )
+    .await
+    .unwrap();
+    sender
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(torrent_bytes),
+            Some(AddTorrentOptions {
+                output_folder: Some(content.path().to_str().unwrap().to_owned()),
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(8), download.wait_until_completed())
+        .await
+        .expect("the download should redial its sender within seconds")
+        .unwrap();
+}
