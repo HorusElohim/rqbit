@@ -23,6 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::trace;
 
 use crate::{
+    metadata_progress::{InfoChecksumMismatch, MetadataObserver, MetadataProgress},
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
     },
@@ -30,6 +31,7 @@ use crate::{
     stream_connect::{ConnectionKind, StreamConnector},
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_metainfo_from_peer(
     addr: SocketAddr,
     peer_id: Id20,
@@ -38,6 +40,7 @@ pub(crate) async fn read_metainfo_from_peer(
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    observer: Option<MetadataObserver>,
 ) -> anyhow::Result<TorrentAndInfoBytes> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
         Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
@@ -50,6 +53,7 @@ pub(crate) async fn read_metainfo_from_peer(
         result_tx: Mutex::new(Some(result_tx)),
         locked: RwLock::new(None),
         client_name_and_version,
+        observer,
     };
     let connection = PeerConnection::new(
         addr,
@@ -80,6 +84,7 @@ struct HandlerLocked {
     total_pieces: usize,
     buffer: Vec<u8>,
     received_pieces: Vec<bool>,
+    received_bytes: u32,
 }
 
 impl HandlerLocked {
@@ -97,6 +102,7 @@ impl HandlerLocked {
             received_pieces,
             buffer,
             total_pieces,
+            received_bytes: 0,
         })
     }
     fn piece_size(&self, index: u32) -> usize {
@@ -132,13 +138,14 @@ impl HandlerLocked {
         }
         d.copy_to_slice(&mut self.buffer[offset..offset + d.len()]);
         self.received_pieces[piece as usize] = true;
+        self.received_bytes += u32::try_from(size)?;
 
         if self.received_pieces.iter().all(|p| *p) {
             // check metadata
             let mut hash = Sha1::new();
             hash.update(&self.buffer);
             if hash.finish() != info_hash.0 {
-                anyhow::bail!("info checksum invalid");
+                return Err(InfoChecksumMismatch.into());
             }
             Ok(true)
         } else {
@@ -160,6 +167,15 @@ struct Handler {
     >,
     locked: RwLock<Option<HandlerLocked>>,
     client_name_and_version: String,
+    observer: Option<MetadataObserver>,
+}
+
+impl Handler {
+    fn report(&self, progress: MetadataProgress) {
+        if let Some(observer) = &self.observer {
+            observer(progress);
+        }
+    }
 }
 
 impl PeerConnectionHandler for Handler {
@@ -177,6 +193,7 @@ impl PeerConnectionHandler for Handler {
                 "this peer does not support extended handshaking, which is a prerequisite to download metadata"
             )
         }
+        self.report(MetadataProgress::Connected { addr: self.addr });
         Ok(())
     }
 
@@ -190,6 +207,13 @@ impl PeerConnectionHandler for Handler {
                 .as_mut()
                 .unwrap()
                 .record_piece(&utdata, &self.info_hash)?;
+            if let Some(locked) = self.locked.read().as_ref() {
+                self.report(MetadataProgress::Received {
+                    addr: self.addr,
+                    received_bytes: locked.received_bytes,
+                    metadata_bytes: locked.metadata_size,
+                });
+            }
             if piece_ready {
                 let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
                 let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
@@ -241,6 +265,10 @@ impl PeerConnectionHandler for Handler {
             .send(WriterRequest::Message(Message::Interested))?;
 
         let inner = HandlerLocked::new(metadata_size)?;
+        self.report(MetadataProgress::Offered {
+            addr: self.addr,
+            metadata_bytes: metadata_size,
+        });
         let total_pieces = inner.total_pieces;
 
         self.locked.write().replace(inner);
