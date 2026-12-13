@@ -160,7 +160,7 @@ impl PersistentDht {
             let listen_addr = dht_listen_addr(port, stored_port, ipv4_only);
             let peer_id = routing_table.as_ref().map(|r| r.id());
 
-            let dht_config = DhtConfig {
+            let config = DhtConfig {
                 peer_id,
                 bootstrap_addrs,
                 routing_table,
@@ -170,7 +170,9 @@ impl PersistentDht {
                 bind_device,
                 ..Default::default()
             };
-            let dht = DhtState::with_config(dht_config).await?;
+            let dht =
+                DhtState::with_preferred_port(config, port.is_none() && stored_port.is_some())
+                    .await?;
             spawn_with_cancel::<anyhow::Error>(
                 debug_span!("dht_persistence"),
                 "dht_persistence",
@@ -212,6 +214,41 @@ impl PersistentDht {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_occupied_saved_port_rebinds_without_losing_identity() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_filename = dir.path().join("dht.json");
+        let occupied = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let addr = occupied.local_addr()?;
+        let id = crate::Id20::from_bytes(&[42; 20])?;
+        serde_json::to_writer(
+            std::fs::File::create(&config_filename)?,
+            &DhtSerialize::<_, PeerStore> {
+                addr,
+                table: RoutingTable::new(id, None),
+                table_v6: None,
+                peer_store: None,
+            },
+        )?;
+
+        let dht = PersistentDht::create(
+            DhtPersistenceConfig {
+                config_filename: Some(config_filename),
+                ..Default::default()
+            },
+            None,
+            true,
+            Some(Vec::new()),
+            None,
+            None,
+        )
+        .await?;
+        assert_ne!(dht.listen_addr().port(), addr.port());
+        assert_eq!(dht.with_routing_tables(|v4, _| v4.id()), id);
+        dht.cancellation_token().cancel();
+        Ok(())
+    }
 
     #[test]
     fn no_port_no_stored_v6() {
