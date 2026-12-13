@@ -171,6 +171,10 @@ impl TorrentStateLocked {
     }
 }
 
+/// The longest a peer named in `initial_peers` waits before it is dialled
+/// again. Other peers back off exponentially, up to an hour.
+const DIRECT_PEER_REDIAL: Duration = Duration::from_secs(5);
+
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
 pub enum AddIncomingPeerResult {
@@ -1385,16 +1389,22 @@ impl PeerHandler {
             }
         };
 
-        let _error = match error {
-            Some(e) => e,
+        // A peer the caller named directly (an invitation's sender) is the
+        // only route to the content: keep redialling it, even after a clean
+        // close, at most DIRECT_PEER_REDIAL apart.
+        let direct = self.state.shared.options.initial_peers.contains(&handle);
+
+        match error {
+            Some(_) => {
+                self.counters.errors.fetch_add(1, Ordering::Relaxed);
+            }
+            None if direct => {}
             None => {
                 trace!("peer died without errors, not re-queueing");
                 pe.value_mut().set_state(PeerState::NotNeeded, peers);
                 return Ok(());
             }
-        };
-
-        self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        }
 
         if self.state.is_finished_and_no_active_streams() {
             debug!("torrent finished, not re-queueing");
@@ -1413,7 +1423,11 @@ impl PeerHandler {
             return Ok(());
         }
 
-        let backoff = pe.value_mut().stats.backoff.next();
+        let backoff = if direct {
+            Some(DIRECT_PEER_REDIAL)
+        } else {
+            pe.value_mut().stats.backoff.next()
+        };
 
         // Prevent deadlocks.
         drop(pe);
