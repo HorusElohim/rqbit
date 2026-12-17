@@ -7,6 +7,7 @@ use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
+    SwarmKey,
     metadata_progress::{MetadataObserver, MetadataProgress, classify_failure, redial_delay},
     peer_connection::PeerConnectionOptions,
     peer_info_reader,
@@ -45,6 +46,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    swarm_key: Option<SwarmKey>,
     observer: Option<MetadataObserver>,
 ) -> ReadMetainfoResult<A> {
     let mut seen = HashSet::<SocketAddr>::new();
@@ -62,6 +64,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
         let semaphore = &semaphore;
         let connector = connector.clone();
         let client_name_and_version = client_name_and_version.clone();
+        let swarm_key = swarm_key.clone();
         let observer = observer.clone();
         async move {
             tokio::time::sleep(delay).await;
@@ -77,6 +80,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 BlockingSpawner::new(1),
                 connector,
                 client_name_and_version,
+                swarm_key,
                 observer,
             )
             .instrument(debug_span!("read_metainfo_from_peer", ?addr))
@@ -177,6 +181,7 @@ mod tests {
             None,
             Arc::new(StreamConnector::new(Default::default()).await.unwrap()),
             crate::client_name_and_version().to_owned(),
+            None,
             None,
         )
         .await

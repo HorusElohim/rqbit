@@ -30,6 +30,9 @@ pub struct SerializedTorrent {
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
+    /// Restored with the torrent: a sealed torrent must never come back open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swarm_key: Option<crate::SwarmKey>,
 }
 
 impl SerializedTorrent {
@@ -59,6 +62,7 @@ impl SerializedTorrent {
             ),
             only_files: self.only_files,
             overwrite: true,
+            swarm_key: self.swarm_key,
             ..Default::default()
         };
 

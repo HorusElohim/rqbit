@@ -66,6 +66,7 @@ mod peer_connection;
 mod peer_info_reader;
 mod piece_tracker;
 mod read_buf;
+mod sealed_wire;
 pub mod session;
 mod session_persistence;
 pub mod session_stats;
@@ -99,6 +100,7 @@ pub use librqbit_core::torrent_metainfo::{
 pub use listen::{ListenerMode, ListenerOptions};
 pub use metadata_progress::{MetadataFailure, MetadataObserver, MetadataProgress};
 pub use peer_connection::PeerConnectionOptions;
+pub use sealed_wire::SwarmKey;
 pub use session::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
