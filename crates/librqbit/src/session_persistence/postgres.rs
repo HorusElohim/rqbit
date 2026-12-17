@@ -41,6 +41,7 @@ impl TorrentsTableRecord {
                     .only_files
                     .map(|v| v.into_iter().map(|v| v as usize).collect()),
                 is_paused: self.is_paused,
+                swarm_key: None,
             },
         ))
     }
@@ -96,6 +97,12 @@ impl SessionPersistenceStore for PostgresSessionStorage {
     }
 
     async fn store(&self, id: TorrentId, torrent: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        // This table has no column for the key, and a sealed torrent restored
+        // without it would come back open.
+        anyhow::ensure!(
+            torrent.shared().options.swarm_key.is_none(),
+            "postgres persistence cannot keep a sealed torrent's swarm key"
+        );
         let torrent_bytes = torrent
             .metadata
             .load()

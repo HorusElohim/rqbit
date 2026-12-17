@@ -23,6 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::trace;
 
 use crate::{
+    SwarmKey,
     metadata_progress::{InfoChecksumMismatch, MetadataObserver, MetadataProgress},
     peer_connection::{
         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
@@ -40,6 +41,7 @@ pub(crate) async fn read_metainfo_from_peer(
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    swarm_key: Option<SwarmKey>,
     observer: Option<MetadataObserver>,
 ) -> anyhow::Result<TorrentAndInfoBytes> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
@@ -53,6 +55,7 @@ pub(crate) async fn read_metainfo_from_peer(
         result_tx: Mutex::new(Some(result_tx)),
         locked: RwLock::new(None),
         client_name_and_version,
+        swarm_key,
         observer,
     };
     let connection = PeerConnection::new(
@@ -167,6 +170,7 @@ struct Handler {
     >,
     locked: RwLock<Option<HandlerLocked>>,
     client_name_and_version: String,
+    swarm_key: Option<SwarmKey>,
     observer: Option<MetadataObserver>,
 }
 
@@ -179,6 +183,10 @@ impl Handler {
 }
 
 impl PeerConnectionHandler for Handler {
+    fn swarm_key(&self) -> Option<&SwarmKey> {
+        self.swarm_key.as_ref()
+    }
+
     fn should_send_bitfield(&self) -> bool {
         false
     }

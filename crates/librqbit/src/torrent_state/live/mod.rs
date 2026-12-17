@@ -1194,6 +1194,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .is_some()
     }
 
+    fn swarm_key(&self) -> Option<&crate::SwarmKey> {
+        self.state.shared.options.swarm_key.as_ref()
+    }
+
     fn on_uploaded_bytes(&self, bytes: u32) {
         self.counters
             .uploaded_bytes
@@ -2177,9 +2181,7 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
 }
 
 fn has_required_client_name(client_name: Option<&str>, marker: Option<&str>) -> bool {
-    marker.map_or(true, |marker| {
-        client_name.is_some_and(|client_name| client_name.contains(marker))
-    })
+    marker.is_none_or(|marker| client_name.is_some_and(|client_name| client_name.contains(marker)))
 }
 
 #[cfg(test)]
@@ -2191,7 +2193,11 @@ mod completion_checkpoint_tests {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source.bin");
         const PIECE_LENGTH: u32 = 2 * 1024 * 1024;
-        std::fs::write(&source, vec![0x53; FLUSH_BITV_EVERY_BYTES as usize]).unwrap();
+        std::fs::write(
+            &source,
+            vec![0x53; usize::try_from(FLUSH_BITV_EVERY_BYTES).unwrap()],
+        )
+        .unwrap();
         let metainfo = crate::create_torrent(
             &source,
             crate::CreateTorrentOptions {
