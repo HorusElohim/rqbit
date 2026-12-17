@@ -136,6 +136,24 @@ mod conformance {
             .unwrap()
     }
 
+    /// Two frames each way, so the counter nonce is checked past zero, where
+    /// its byte order first shows.
+    const MESSAGES: [&[u8]; 2] = [b"first", b"second"];
+
+    async fn write_frame(
+        transport: &mut snow::TransportState,
+        write: &mut tokio::net::tcp::OwnedWriteHalf,
+        message: &[u8],
+    ) {
+        let mut frame = vec![0; 64];
+        let len = transport.write_message(message, &mut frame).unwrap();
+        write
+            .write_all(&u16::try_from(len).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        write.write_all(&frame[..len]).await.unwrap();
+    }
+
     async fn read_frame(read: &mut tokio::net::tcp::OwnedReadHalf) -> Vec<u8> {
         let mut header = [0; 2];
         read.read_exact(&mut header).await.unwrap();
@@ -161,29 +179,30 @@ mod conformance {
             their_write.write_all(&reply).await.unwrap();
             let mut transport = responder.into_transport_mode().unwrap();
 
-            let mut plain = vec![0; MAX_PLAINTEXT];
-            let len = transport
-                .read_message(&read_frame(&mut their_read).await, &mut plain)
-                .unwrap();
-            assert_eq!(&plain[..len], b"from rqbit");
-
-            let mut frame = vec![0; 64];
-            let len = transport.write_message(b"from snow", &mut frame).unwrap();
-            their_write
-                .write_all(&u16::try_from(len).unwrap().to_be_bytes())
-                .await
-                .unwrap();
-            their_write.write_all(&frame[..len]).await.unwrap();
+            for message in MESSAGES {
+                let mut plain = vec![0; MAX_PLAINTEXT];
+                let len = transport
+                    .read_message(&read_frame(&mut their_read).await, &mut plain)
+                    .unwrap();
+                assert_eq!(&plain[..len], message);
+            }
+            for message in MESSAGES {
+                write_frame(&mut transport, &mut their_write, message).await;
+            }
         };
         let ours = async move {
             let (mut read, mut write) =
                 initiate(&SwarmKey::from(KEY), &INFO_HASH, read, write, &handshake())
                     .await
                     .unwrap();
-            write.write_all(b"from rqbit").await.unwrap();
-            let mut answer = [0; 9];
-            read.read_exact(&mut answer).await.unwrap();
-            assert_eq!(&answer, b"from snow");
+            for message in MESSAGES {
+                write.write_all(message).await.unwrap();
+            }
+            for message in MESSAGES {
+                let mut answer = vec![0; message.len()];
+                read.read_exact(&mut answer).await.unwrap();
+                assert_eq!(answer, message);
+            }
         };
         tokio::join!(reference, ours);
     }
@@ -206,19 +225,16 @@ mod conformance {
             initiator.read_message(&reply, &mut []).unwrap();
             let mut transport = initiator.into_transport_mode().unwrap();
 
-            let mut frame = vec![0; 64];
-            let len = transport.write_message(b"from snow", &mut frame).unwrap();
-            their_write
-                .write_all(&u16::try_from(len).unwrap().to_be_bytes())
-                .await
-                .unwrap();
-            their_write.write_all(&frame[..len]).await.unwrap();
-
-            let mut plain = vec![0; MAX_PLAINTEXT];
-            let len = transport
-                .read_message(&read_frame(&mut their_read).await, &mut plain)
-                .unwrap();
-            assert_eq!(&plain[..len], b"from rqbit");
+            for message in MESSAGES {
+                write_frame(&mut transport, &mut their_write, message).await;
+            }
+            for message in MESSAGES {
+                let mut plain = vec![0; MAX_PLAINTEXT];
+                let len = transport
+                    .read_message(&read_frame(&mut their_read).await, &mut plain)
+                    .unwrap();
+                assert_eq!(&plain[..len], message);
+            }
         };
         let ours = async move {
             let mut opening = [0; OPENING_LEN];
@@ -226,10 +242,14 @@ mod conformance {
             let opened = open(&SwarmKey::from(KEY), &INFO_HASH, &opening).unwrap();
             assert_eq!(opened.handshake, handshake());
             let (mut read, mut write) = opened.reply(read, write).await.unwrap();
-            let mut greeting = [0; 9];
-            read.read_exact(&mut greeting).await.unwrap();
-            assert_eq!(&greeting, b"from snow");
-            write.write_all(b"from rqbit").await.unwrap();
+            for message in MESSAGES {
+                let mut greeting = vec![0; message.len()];
+                read.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, message);
+            }
+            for message in MESSAGES {
+                write.write_all(message).await.unwrap();
+            }
         };
         tokio::join!(reference, ours);
     }
