@@ -8,7 +8,7 @@ use std::{
 use anyhow::bail;
 use librqbit_core::{Id20, crate_version, peer_id::generate_azereus_style};
 use parking_lot::RwLock;
-use rand::{Rng, RngExt, SeedableRng, rng};
+use rand::{Rng, SeedableRng};
 use tempfile::TempDir;
 use tracing::{info, trace};
 
@@ -66,9 +66,10 @@ impl TestPeerMetadata {
     }
 
     pub fn as_peer_id(&self) -> Id20 {
+        // The Azureus-style id already ends in random bytes; overwriting all of
+        // it would erase the marker, and with it every injected fault.
         let mut peer_id = generate_azereus_style(*b"rQ", crate_version!());
         peer_id.0[15..19].copy_from_slice(b"test");
-        rng().fill(&mut peer_id.0);
         peer_id.0[14] = self.server_id;
         peer_id.0[13] = self.max_random_sleep_ms;
         peer_id
@@ -176,6 +177,39 @@ impl DropChecks {
             )
         }
         Ok(())
+    }
+}
+
+/// A peer's bytes handed to a reader one scripted read at a time, then the end
+/// of the stream: fragmentation chosen by the test rather than the network.
+pub struct ScriptedReads(std::collections::VecDeque<Vec<u8>>);
+
+impl ScriptedReads {
+    pub fn new(reads: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        Self(reads.into_iter().collect())
+    }
+
+    /// `bytes` in reads of at most `size` bytes.
+    pub fn chunked(bytes: &[u8], size: usize) -> Self {
+        Self::new(bytes.chunks(size).map(<[u8]>::to_vec))
+    }
+}
+
+impl tokio::io::AsyncRead for ScriptedReads {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(read) = self.0.front_mut() {
+            let taken = read.len().min(out.remaining());
+            out.put_slice(&read[..taken]);
+            read.drain(..taken);
+            if read.is_empty() {
+                self.0.pop_front();
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
     }
 }
 

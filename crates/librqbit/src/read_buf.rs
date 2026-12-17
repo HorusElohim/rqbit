@@ -2,7 +2,7 @@ use std::{io::IoSliceMut, time::Duration};
 
 use crate::{Error, Result};
 use crate::{
-    peer_connection::with_timeout, type_aliases::BoxAsyncReadVectored,
+    peer_connection::with_timeout, sealed_wire::OPENING_LEN, type_aliases::BoxAsyncReadVectored,
     vectored_traits::AsyncReadVectoredExt,
 };
 use futures::TryFutureExt;
@@ -11,6 +11,14 @@ use tokio::io::AsyncReadExt;
 
 // This should be greater than MAX_MSG_LEN
 const BUFLEN: usize = 0x8000; // 32kb
+
+/// How a peer opened a connection.
+pub enum Opening {
+    /// BitTorrent's own handshake, in the clear.
+    Plain(Handshake),
+    /// A sealed opening (see `sealed_wire`), not yet read with any key.
+    Sealed(Box<[u8; OPENING_LEN]>),
+}
 
 /// A ringbuffer for reading bittorrent messages from socket.
 /// Messages may thus span 2 slices (notably, Piece message and UtMetadata messages), which is reflected in their contents.
@@ -49,15 +57,30 @@ impl ReadBuf {
 
     // Read the BT handshake.
     // This MUST be run as the first operation on the buffer.
-    //
-    // The 68-byte handshake may arrive split across several reads (e.g. when the
-    // peer, or a proxy in between, writes it in more than one chunk), so keep
-    // reading until it is complete. The timeout covers the whole handshake.
     pub async fn read_handshake(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Handshake> {
+        match self.read_opening(conn, timeout).await? {
+            Opening::Plain(handshake) => Ok(handshake),
+            Opening::Sealed(_) => Err(Error::DeserializeHandshake(
+                MessageDeserializeError::HandshakePstrWrongContent,
+            )),
+        }
+    }
+
+    // Read how the peer opened the connection: the BT handshake, or a sealed
+    // opening. This MUST be run as the first operation on the buffer.
+    //
+    // The 68-byte handshake may arrive split across several reads (e.g. when the
+    // peer, or a proxy in between, writes it in more than one chunk), so keep
+    // reading until it is complete. The timeout covers the whole handshake.
+    pub async fn read_opening(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        timeout: Duration,
+    ) -> Result<Opening> {
         self.start = 0;
         self.len = 0;
         with_timeout("reading", timeout, async {
@@ -73,9 +96,20 @@ impl ReadBuf {
                 match Handshake::deserialize(&self.buf[..self.len]) {
                     Ok((h, size)) => {
                         self.advance(size);
-                        return Ok(h);
+                        return Ok(Opening::Plain(h));
                     }
                     Err(MessageDeserializeError::NotEnoughData(..)) => continue,
+                    // Not BitTorrent's greeting. A sealed opener sends exactly
+                    // its opening, then waits for the reply.
+                    Err(
+                        MessageDeserializeError::HandshakePstrWrongLength(_)
+                        | MessageDeserializeError::HandshakePstrWrongContent,
+                    ) if self.len <= OPENING_LEN => {
+                        if let Ok(opening) = <[u8; OPENING_LEN]>::try_from(&self.buf[..self.len]) {
+                            self.len = 0;
+                            return Ok(Opening::Sealed(Box::new(opening)));
+                        }
+                    }
                     Err(e) => return Err(Error::DeserializeHandshake(e)),
                 }
             }
@@ -234,7 +268,7 @@ mod tests {
         vectored_traits::AsyncReadVectored,
     };
 
-    use super::{BUFLEN, ReadBuf};
+    use super::{BUFLEN, Opening, ReadBuf};
 
     #[test]
     fn test_ringbuf_ranges() {
@@ -400,6 +434,57 @@ mod tests {
         let h = read_handshake_written_as(chunks).await.unwrap();
         assert_eq!(h.info_hash.0, [0xaa; 20]);
         assert_eq!(h.peer_id.0, [0xbb; 20]);
+    }
+
+    /// How the reader takes `reads`, scripted read by read.
+    async fn opening_of(reads: Vec<Vec<u8>>) -> crate::Result<Opening> {
+        use crate::{
+            tests::test_util::ScriptedReads, vectored_traits::AsyncReadVectoredIntoCompat,
+        };
+        let mut reader: BoxAsyncReadVectored =
+            Box::new(ScriptedReads::new(reads).into_vectored_compat());
+        ReadBuf::new()
+            .read_opening(&mut reader, Duration::from_secs(5))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_sealed_opening_split_across_reads_is_reassembled() {
+        // Whether or not its first byte happens to be the handshake's length.
+        for first in [0x42, 19] {
+            let mut opening = [0xa5; crate::sealed_wire::OPENING_LEN];
+            opening[0] = first;
+            let reads = vec![
+                opening[..1].to_vec(),
+                opening[1..40].to_vec(),
+                opening[40..].to_vec(),
+            ];
+            match opening_of(reads).await {
+                Ok(Opening::Sealed(read)) => assert_eq!(*read, opening),
+                Ok(Opening::Plain(_)) => panic!("read as a handshake"),
+                Err(error) => panic!("refused: {error:?}"),
+            }
+        }
+    }
+
+    /// A sealed opener waits for the reply before it may send anything, so
+    /// bytes behind its opening are refused rather than carried, unopened,
+    /// into the sealed stream.
+    #[tokio::test]
+    async fn bytes_sent_ahead_of_the_sealed_reply_are_refused() {
+        let opening = vec![0x42; crate::sealed_wire::OPENING_LEN + 5];
+        assert!(matches!(
+            opening_of(vec![opening]).await,
+            Err(crate::Error::DeserializeHandshake(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_sealed_opening_cut_short_is_an_error() {
+        assert!(matches!(
+            opening_of(vec![vec![0x42; 50]]).await,
+            Err(crate::Error::PeerDisconnectedReadingHandshake)
+        ));
     }
 
     #[tokio::test]

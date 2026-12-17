@@ -4,7 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Error, Result, session::CheckedIncomingConnection, stream_connect::ConnectionKind};
+use crate::{
+    Error, Result, SwarmKey, sealed_wire, session::CheckedIncomingConnection,
+    stream_connect::ConnectionKind,
+};
 use buffers::{ByteBuf, ByteBufOwned};
 use futures::TryFutureExt;
 use librqbit_core::{
@@ -57,6 +60,10 @@ pub trait PeerConnectionHandler {
     }
     fn requires_client_name_marker(&self) -> bool {
         false
+    }
+    /// The key this torrent's peer wire is sealed with, if it is sealed.
+    fn swarm_key(&self) -> Option<&SwarmKey> {
+        None
     }
 }
 
@@ -227,7 +234,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
+        let (ckind, read, mut write) = with_timeout(
             "connecting",
             connect_timeout,
             self.connector.connect(self.addr),
@@ -240,14 +247,29 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
             let handshake = Handshake::new(self.info_hash, self.peer_id);
             let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
-            with_timeout(
-                "writing",
-                rwtimeout,
-                write
-                    .write_all(&write_buf[..hsz])
-                    .map_err(Error::WriteHandshake),
-            )
-            .await?;
+            let (mut read, write) = match self.handler.swarm_key() {
+                // The handshake rides in the opening, so sealing adds no round trip.
+                Some(key) => {
+                    with_timeout(
+                        "sealing",
+                        rwtimeout,
+                        sealed_wire::initiate(key, &self.info_hash, read, write, &write_buf[..hsz])
+                            .map_err(Error::WriteHandshake),
+                    )
+                    .await?
+                }
+                None => {
+                    with_timeout(
+                        "writing",
+                        rwtimeout,
+                        write
+                            .write_all(&write_buf[..hsz])
+                            .map_err(Error::WriteHandshake),
+                    )
+                    .await?;
+                    (read, write)
+                }
+            };
 
             let mut read_buf = ReadBuf::new();
             let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
