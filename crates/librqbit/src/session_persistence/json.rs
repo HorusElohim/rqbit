@@ -147,6 +147,7 @@ impl JsonSessionPersistenceStore {
             only_files: torrent.only_files().clone(),
             is_paused: torrent.is_paused(),
             output_folder: torrent.shared().options.output_folder.clone(),
+            swarm_key: torrent.shared().options.swarm_key.clone(),
         };
 
         let torrent_bytes = torrent

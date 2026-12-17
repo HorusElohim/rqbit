@@ -23,8 +23,8 @@ use crate::{
     limits::{Limits, LimitsConfig},
     listen::{Accept, ListenerOptions},
     merge_streams::merge_streams,
-    peer_connection::PeerConnectionOptions,
-    read_buf::ReadBuf,
+    peer_connection::{PeerConnectionOptions, with_timeout},
+    read_buf::{Opening, ReadBuf},
     session_persistence::{SessionPersistenceStore, json::JsonSessionPersistenceStore},
     session_stats::SessionStats,
     spawn_utils::BlockingSpawner,
@@ -292,6 +292,12 @@ pub struct AddTorrentOptions {
     /// BitTorrent behavior unchanged.
     #[serde(default)]
     pub required_client_name_marker: Option<String>,
+
+    /// Seal every peer connection of this torrent with this key (see
+    /// [`crate::SwarmKey`]); peers without it are refused. Persisted with the
+    /// torrent, never accepted from the HTTP API.
+    #[serde(skip)]
+    pub swarm_key: Option<crate::SwarmKey>,
 
     /// Told each step of a magnet's metadata lookup. Not persisted.
     #[serde(skip)]
@@ -952,10 +958,26 @@ impl Session {
         }
 
         let mut read_buf = ReadBuf::new();
-        let h = read_buf
-            .read_handshake(&mut reader, rwtimeout)
+        let opening = read_buf
+            .read_opening(&mut reader, rwtimeout)
             .await
             .context("error reading handshake")?;
+        let (h, sealed_for, reader, writer) = match opening {
+            Opening::Plain(h) => (h, None, reader, writer),
+            Opening::Sealed(opening) => {
+                let (info_hash, opened) = self
+                    .open_sealed(&opening)
+                    .context("no sealed torrent accepts this opening")?;
+                let h = Handshake::deserialize(&opened.handshake)
+                    .context("error reading sealed handshake")?
+                    .0;
+                let sealing = opened
+                    .reply(reader, writer)
+                    .map_err(crate::Error::WriteHandshake);
+                let (reader, writer) = with_timeout("sealing", rwtimeout, sealing).await?;
+                (h, Some(info_hash), reader, writer)
+            }
+        };
         trace!("received handshake from {addr}: {:?}", h);
 
         if h.peer_id == self.peer_id {
@@ -970,6 +992,17 @@ impl Session {
             .find(|(_, t)| t.info_hash() == h.info_hash)
             .map(|(id, t)| (*id, t.clone()))
             .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
+
+        // A sealed torrent never talks in the clear, and a sealed opening
+        // admits a peer only to the torrent whose key opened it.
+        let sealed = torrent.shared().options.swarm_key.is_some();
+        match sealed_for {
+            None if sealed => bail!("torrent {id} accepts only sealed peers"),
+            Some(info_hash) if info_hash != h.info_hash => {
+                bail!("sealed opening names another torrent than its key")
+            }
+            _ => {}
+        }
 
         let live = torrent
             .live_wait_initializing(Duration::from_secs(5))
@@ -987,6 +1020,26 @@ impl Session {
                 read_buf,
             },
         ))
+    }
+
+    /// The sealed torrent whose key reads `opening`, and what it read.
+    fn open_sealed(
+        &self,
+        opening: &[u8; crate::sealed_wire::OPENING_LEN],
+    ) -> Option<(Id20, crate::sealed_wire::Opened)> {
+        let keys = self
+            .db
+            .read()
+            .torrents
+            .values()
+            .filter_map(|t| Some((t.info_hash(), t.shared().options.swarm_key.clone()?)))
+            .collect::<Vec<_>>();
+        keys.iter().find_map(|(info_hash, key)| {
+            Some((
+                *info_hash,
+                crate::sealed_wire::open(key, info_hash, opening)?,
+            ))
+        })
     }
 
     async fn task_listener<A: Accept>(
@@ -1290,6 +1343,7 @@ impl Session {
                             &trackers,
                             opts.peer_opts,
                             opts.initial_peers.clone().unwrap_or_default(),
+                            opts.swarm_key.clone(),
                             opts.metadata_observer.clone(),
                         )
                         .await?;
@@ -1391,6 +1445,7 @@ impl Session {
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     required_client_name_marker: opts.required_client_name_marker.clone(),
+                    swarm_key: opts.swarm_key.clone(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
@@ -1669,6 +1724,7 @@ impl Session {
         self.announce_port
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_magnet(
         self: &Arc<Self>,
         info_hash: Id20,
@@ -1676,6 +1732,7 @@ impl Session {
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
         direct_peers: Vec<SocketAddr>,
+        swarm_key: Option<crate::SwarmKey>,
         observer: Option<crate::metadata_progress::MetadataObserver>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
@@ -1686,6 +1743,7 @@ impl Session {
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            swarm_key,
             observer,
         )
         .await
