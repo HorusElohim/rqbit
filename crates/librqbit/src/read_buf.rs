@@ -268,7 +268,7 @@ mod tests {
         vectored_traits::AsyncReadVectored,
     };
 
-    use super::{BUFLEN, ReadBuf};
+    use super::{BUFLEN, Opening, ReadBuf};
 
     #[test]
     fn test_ringbuf_ranges() {
@@ -434,6 +434,57 @@ mod tests {
         let h = read_handshake_written_as(chunks).await.unwrap();
         assert_eq!(h.info_hash.0, [0xaa; 20]);
         assert_eq!(h.peer_id.0, [0xbb; 20]);
+    }
+
+    /// How the reader takes `reads`, scripted read by read.
+    async fn opening_of(reads: Vec<Vec<u8>>) -> crate::Result<Opening> {
+        use crate::{
+            tests::test_util::ScriptedReads, vectored_traits::AsyncReadVectoredIntoCompat,
+        };
+        let mut reader: BoxAsyncReadVectored =
+            Box::new(ScriptedReads::new(reads).into_vectored_compat());
+        ReadBuf::new()
+            .read_opening(&mut reader, Duration::from_secs(5))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_sealed_opening_split_across_reads_is_reassembled() {
+        // Whether or not its first byte happens to be the handshake's length.
+        for first in [0x42, 19] {
+            let mut opening = [0xa5; crate::sealed_wire::OPENING_LEN];
+            opening[0] = first;
+            let reads = vec![
+                opening[..1].to_vec(),
+                opening[1..40].to_vec(),
+                opening[40..].to_vec(),
+            ];
+            match opening_of(reads).await {
+                Ok(Opening::Sealed(read)) => assert_eq!(*read, opening),
+                Ok(Opening::Plain(_)) => panic!("read as a handshake"),
+                Err(error) => panic!("refused: {error:?}"),
+            }
+        }
+    }
+
+    /// A sealed opener waits for the reply before it may send anything, so
+    /// bytes behind its opening are refused rather than carried, unopened,
+    /// into the sealed stream.
+    #[tokio::test]
+    async fn bytes_sent_ahead_of_the_sealed_reply_are_refused() {
+        let opening = vec![0x42; crate::sealed_wire::OPENING_LEN + 5];
+        assert!(matches!(
+            opening_of(vec![opening]).await,
+            Err(crate::Error::DeserializeHandshake(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_sealed_opening_cut_short_is_an_error() {
+        assert!(matches!(
+            opening_of(vec![vec![0x42; 50]]).await,
+            Err(crate::Error::PeerDisconnectedReadingHandshake)
+        ));
     }
 
     #[tokio::test]
