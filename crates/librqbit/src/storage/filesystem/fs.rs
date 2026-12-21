@@ -93,6 +93,11 @@ impl TorrentStorage for FilesystemStorage {
 
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
         let f = &self.opened_files.get(file_id).context("no such file")?;
+        // Truncating to the current length still stamps the file's mtime, so
+        // every restart would touch each complete, verified file.
+        if f.lock_read()?.metadata()?.len() == len {
+            return Ok(());
+        }
         #[cfg(windows)]
         f.try_mark_sparse()?;
         Ok(f.lock_read()?.set_len(len)?)
@@ -165,5 +170,36 @@ impl TorrentStorage for FilesystemStorage {
 
         self.opened_files = files;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    #[test]
+    fn a_file_already_at_its_length_keeps_its_modification_time() {
+        let dir = tempfile::TempDir::with_prefix("rqbit_fs_length").unwrap();
+        let path = dir.path().join("verified.bin");
+        std::fs::write(&path, [7u8; 1000]).unwrap();
+        let verified_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_modified(verified_at).unwrap();
+        let storage = FilesystemStorage {
+            output_folder: dir.path().to_owned(),
+            opened_files: vec![OpenedFile::new(path.clone(), file)],
+        };
+
+        storage.ensure_file_length(0, 1000).unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), 1000);
+        assert_eq!(metadata.modified().unwrap(), verified_at);
     }
 }
