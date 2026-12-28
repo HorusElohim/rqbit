@@ -3460,7 +3460,7 @@ dependencies = [
 [[package]]
 name = "librqbit-dualstack-sockets"
 version = "0.7.0"
-source = "git+https://github.com/HorusElohim/librqbit-dualstack-sockets?rev=9d142bc#9d142bcbdb4ea13bdc44038668bbc14e3191da1e"
+source = "git+https://github.com/HorusElohim/librqbit-dualstack-sockets?rev=52c9286#52c9286be5e2a9c8f21a73f4e73bb41862306478"
 dependencies = [
  "axum",
  "backon",

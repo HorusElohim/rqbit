@@ -108,7 +108,7 @@ intervaltree = "0.2"
 itertools = "0.15"
 leaky-bucket = "1.1"
 libc = "0.2"
-librqbit-dualstack-sockets = { git = "https://github.com/HorusElohim/librqbit-dualstack-sockets", rev = "9d142bc" }
+librqbit-dualstack-sockets = { git = "https://github.com/HorusElohim/librqbit-dualstack-sockets", rev = "52c9286" }
 librqbit-utp = "0.7"
 lru = "0.18"
 mdns-sd = "0.21"
@@ -161,4 +161,4 @@ windows = "0.62"
 
 [patch.crates-io]
 # Keep all workspace consumers on the same iOS-compatible implementation.
-librqbit-dualstack-sockets = { git = "https://github.com/HorusElohim/librqbit-dualstack-sockets", rev = "9d142bc" }
+librqbit-dualstack-sockets = { git = "https://github.com/HorusElohim/librqbit-dualstack-sockets", rev = "52c9286" }
