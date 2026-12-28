@@ -2,7 +2,7 @@ pub mod json;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -33,6 +33,9 @@ pub struct SerializedTorrent {
     /// Restored with the torrent: a sealed torrent must never come back open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     swarm_key: Option<crate::SwarmKey>,
+    /// Restored with the torrent, so a peer the app named is still redialled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    initial_peers: Vec<SocketAddr>,
 }
 
 impl SerializedTorrent {
@@ -63,6 +66,7 @@ impl SerializedTorrent {
             only_files: self.only_files,
             overwrite: true,
             swarm_key: self.swarm_key,
+            initial_peers: (!self.initial_peers.is_empty()).then_some(self.initial_peers),
             ..Default::default()
         };
 

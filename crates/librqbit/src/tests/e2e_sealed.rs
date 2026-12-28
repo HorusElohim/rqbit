@@ -483,8 +483,8 @@ async fn a_partial_sealed_download_resumes_after_a_session_restart() {
         handle.stats().progress_bytes > 0,
         "the pieces it had are kept"
     );
-    // Peers are not persisted: the app hands them over again, as Portalis
-    // does from the hints it stored.
+    // Only the initial peers are persisted. A peer added later is handed over
+    // again by the app, as Portalis does from the hints it stored.
     let live = handle.live().expect("the restored download is running");
     live.add_peer_if_not_seen(tap.addr).unwrap();
     until_completed(&handle).await;
