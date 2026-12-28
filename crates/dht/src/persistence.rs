@@ -217,10 +217,23 @@ mod tests {
 
     #[tokio::test]
     async fn an_occupied_saved_port_rebinds_without_losing_identity() -> anyhow::Result<()> {
+        let occupied = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        assert_rebinds_away_from(occupied.local_addr()?, true).await
+    }
+
+    // The port's owner is another DHT, bound the way this crate binds one.
+    #[tokio::test]
+    async fn a_saved_port_held_by_another_dht_rebinds() -> anyhow::Result<()> {
+        let occupied = librqbit_dualstack_sockets::UdpSocket::bind_udp(
+            (Ipv6Addr::UNSPECIFIED, 0).into(),
+            Default::default(),
+        )?;
+        assert_rebinds_away_from(occupied.bind_addr(), false).await
+    }
+
+    async fn assert_rebinds_away_from(addr: SocketAddr, ipv4_only: bool) -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let config_filename = dir.path().join("dht.json");
-        let occupied = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        let addr = occupied.local_addr()?;
         let id = crate::Id20::from_bytes(&[42; 20])?;
         serde_json::to_writer(
             std::fs::File::create(&config_filename)?,
@@ -238,7 +251,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-            true,
+            ipv4_only,
             Some(Vec::new()),
             None,
             None,
